@@ -38,7 +38,10 @@ def _bootstrap_admin() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    init_db()
+    # In production (e.g., Vercel serverless), Supabase migrations are already applied via Alembic;
+    # avoid running DDL create_all on every cold start.
+    if settings.app_env.strip().lower() != "production":
+        init_db()
     _bootstrap_admin()
     rag_pipeline.ensure_initialized()
     yield

@@ -191,14 +191,20 @@ def run_chat_turn(
         )
     )
 
-    # Stage 2: Embedding generation (local SentenceTransformers or BM25)
-    emb_model = settings.embedding_model if rag_pipeline.vector_backend.startswith("faiss") else "bm25-tokenizer"
+    # Stage 2 & 3: Hybrid retrieval (Gemini Embeddings + BM25)
+    retrieved = rag_pipeline.retrieve(user_text, top_k=settings.rag_top_k)
+    emb_tokens = rag_pipeline.last_query_embedding_tokens or qp_tokens
+    emb_model = (
+        settings.embedding_model
+        if rag_pipeline.vector_backend.startswith("gemini-embeddings")
+        else "bm25-degraded"
+    )
     turn_token_rows.append(
         record_token_usage(
             db,
             stage="embedding_generation",
             model_name=emb_model,
-            input_tokens=qp_tokens,
+            input_tokens=emb_tokens,
             output_tokens=0,
             user_id=user.id,
             conversation_id=conversation.id,
@@ -206,8 +212,6 @@ def run_chat_turn(
         )
     )
 
-    # Stage 3: Hybrid retrieval
-    retrieved = rag_pipeline.retrieve(user_text, top_k=settings.rag_top_k)
     sources_payload = _format_sources(retrieved)
     context_tok_est = estimate_tokens("\n".join(r.chunk.text for r in retrieved))
     turn_token_rows.append(
@@ -224,7 +228,7 @@ def run_chat_turn(
     )
 
     # Stage 4: LLM generation (real Gemini API call — never fake AI responses)
-    warning: Optional[str] = None
+    warning: Optional[str] = rag_pipeline.degraded_reason if rag_pipeline.degraded else None
     prompt = _build_rag_prompt(user_text, retrieved, history_before)
     gem_result = gemini_service.generate_text(
         prompt,

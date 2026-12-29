@@ -89,14 +89,16 @@ def detect_and_validate_file(filename: str, content: bytes, max_bytes: int) -> T
 
 
 def extract_text_from_pdf(content: bytes) -> str:
-    import pymupdf
+    from pypdf import PdfReader
 
+    reader = PdfReader(io.BytesIO(content))
+    if reader.is_encrypted:
+        raise ValueError("Encrypted PDF resumes are not supported. Please upload an unencrypted PDF.")
     parts: List[str] = []
-    with pymupdf.open(stream=content, filetype="pdf") as doc:
-        for page in doc:
-            txt = page.get_text("text") or ""
-            if txt.strip():
-                parts.append(txt.strip())
+    for page in reader.pages:
+        txt = page.extract_text() or ""
+        if txt.strip():
+            parts.append(txt.strip())
     return "\n\n".join(parts).strip()
 
 

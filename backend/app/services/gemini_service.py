@@ -159,5 +159,34 @@ class GeminiService:
                     pass
         return None, result
 
+    def embed_texts(
+        self,
+        texts: List[str],
+        *,
+        model: Optional[str] = None,
+    ) -> tuple[Optional[List[List[float]]], int, Optional[str]]:
+        """Generate dense vector embeddings via Google GenAI SDK (`gemini-embedding-001`)."""
+        if not texts:
+            return [], 0, None
+        settings = get_settings()
+        emb_model = model or settings.embedding_model or "gemini-embedding-001"
+        client = self._get_client()
+        if client is None:
+            return None, 0, "GEMINI_API_KEY is not configured; semantic embeddings unavailable."
+
+        try:
+            response = client.models.embed_content(model=emb_model, contents=texts)
+            raw_embeddings = getattr(response, "embeddings", None) or []
+            vectors = [list(e.values) for e in raw_embeddings if getattr(e, "values", None)]
+            if len(vectors) != len(texts):
+                return None, 0, f"Embedding count mismatch ({len(vectors)} != {len(texts)})."
+            usage = getattr(response, "usage_metadata", None)
+            tokens = int(getattr(usage, "total_token_count", 0) or 0) if usage else 0
+            if tokens == 0:
+                tokens = sum(estimate_tokens(t) for t in texts)
+            return vectors, tokens, None
+        except Exception as exc:
+            return None, 0, f"Gemini embeddings request failed ({type(exc).__name__})."
+
 
 gemini_service = GeminiService()

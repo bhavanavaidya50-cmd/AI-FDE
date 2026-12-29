@@ -233,6 +233,8 @@ class KBStatusResponse(BaseModel):
     indexed_chunks: int
     embedding_model: str
     vector_backend: str
+    degraded: bool = False
+    degraded_reason: Optional[str] = None
     last_indexed_at: Optional[str] = None
     content_hash: Optional[str] = None
 

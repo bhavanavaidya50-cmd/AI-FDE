@@ -25,6 +25,7 @@ def health_check():
         "pricing_configured": settings.pricing_configured,
         "kb_indexed_chunks": kb["indexed_chunks"],
         "vector_backend": kb["vector_backend"],
+        "rag_degraded": kb["degraded"],
     }
 
 

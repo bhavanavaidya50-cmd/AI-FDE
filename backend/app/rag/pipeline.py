@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -8,9 +9,11 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import httpx
+import numpy as np
 
 from app.core.config import get_settings
 from app.rag.chunker import KBChunk, chunk_knowledge_base, compute_content_hash
+from app.services.gemini_service import gemini_service
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9\+\#\.\-]{1,}")
@@ -28,6 +31,12 @@ def _tokenize(text: str) -> List[str]:
     return [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS and len(t) > 1]
 
 
+def _l2_normalize(matrix: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    norms = np.where(norms == 0, 1.0, norms)
+    return matrix / norms
+
+
 @dataclass
 class RetrievedChunk:
     chunk: KBChunk
@@ -38,10 +47,10 @@ class RetrievedChunk:
 
 class HybridRAGPipeline:
     """
-    Hybrid Retrieval-Augmented Generation pipeline:
-    - Primary vector search: SentenceTransformers embeddings + FAISS IndexFlatIP (cosine sim)
-    - Keyword search: BM25Okapi (via rank-bm25) with lightweight built-in BM25 fallback
-    - Automatic change detection & re-indexing from local file or Google Docs export URL
+    Lightweight Serverless-Ready Hybrid RAG Pipeline:
+    - Primary semantic search: Google Gemini Embeddings (`gemini-embedding-001`) + L2-normalized numpy cosine similarity
+    - Keyword search: BM25Okapi (via rank-bm25) with built-in Okapi BM25 fallback
+    - Explicit degraded-mode reporting: never silently hides semantic embedding failures
     """
 
     def __init__(self) -> None:
@@ -49,8 +58,10 @@ class HybridRAGPipeline:
         self.content_hash: Optional[str] = None
         self.last_indexed_at: Optional[str] = None
         self.vector_backend: str = "uninitialized"
-        self._embedder = None
-        self._faiss_index = None
+        self.degraded: bool = False
+        self.degraded_reason: Optional[str] = None
+        self.last_query_embedding_tokens: int = 0
+        self._chunk_matrix: Optional[np.ndarray] = None
         self._bm25 = None
         self._tokenized_corpus: List[List[str]] = []
         self._doc_freqs: Dict[str, int] = {}
@@ -59,25 +70,20 @@ class HybridRAGPipeline:
 
     def _kb_path(self) -> Path:
         settings = get_settings()
-        return Path(settings.alumnx_kb_local_path)
+        p = Path(settings.alumnx_kb_local_path)
+        if p.exists():
+            return p
+        fallback = Path(__file__).resolve().parent.parent / "data" / "knowledge_base.txt"
+        return fallback if fallback.exists() else p
 
     def _index_dir(self) -> Path:
         settings = get_settings()
-        p = Path(settings.faiss_index_dir)
+        if os.environ.get("VERCEL"):
+            p = Path("/tmp/alumnx_rag_index")
+        else:
+            p = Path(settings.faiss_index_dir)
         p.mkdir(parents=True, exist_ok=True)
         return p
-
-    def _load_embedder(self):
-        if self._embedder is not None:
-            return self._embedder
-        settings = get_settings()
-        try:
-            from sentence_transformers import SentenceTransformer
-
-            self._embedder = SentenceTransformer(settings.embedding_model)
-            return self._embedder
-        except Exception:
-            return None
 
     def _build_bm25(self) -> None:
         self._tokenized_corpus = [_tokenize(c.text) for c in self.chunks]
@@ -105,7 +111,6 @@ class HybridRAGPipeline:
             raw_scores = self._bm25.get_scores(query_tokens)
             return [max(0.0, float(s)) for s in raw_scores]
 
-        # Built-in Okapi BM25 fallback
         n_docs = len(self._tokenized_corpus)
         k1, b = 1.5, 0.75
         scores: List[float] = []
@@ -125,22 +130,31 @@ class HybridRAGPipeline:
         return scores
 
     def _save_metadata(self) -> None:
-        meta_path = self._index_dir() / "metadata.json"
-        payload = {
-            "content_hash": self.content_hash,
-            "last_indexed_at": self.last_indexed_at,
-            "vector_backend": self.vector_backend,
-            "chunk_count": len(self.chunks),
-            "chunks": [c.to_dict() for c in self.chunks],
-        }
-        meta_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            idx_dir = self._index_dir()
+            meta_path = idx_dir / "metadata.json"
+            payload = {
+                "content_hash": self.content_hash,
+                "last_indexed_at": self.last_indexed_at,
+                "vector_backend": self.vector_backend,
+                "degraded": self.degraded,
+                "degraded_reason": self.degraded_reason,
+                "chunk_count": len(self.chunks),
+                "chunks": [c.to_dict() for c in self.chunks],
+            }
+            meta_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            if self._chunk_matrix is not None:
+                np.savez_compressed(idx_dir / "embeddings.npz", matrix=self._chunk_matrix)
+        except OSError:
+            pass
 
     def _try_load_cached_index(self, expected_hash: str) -> bool:
-        meta_path = self._index_dir() / "metadata.json"
-        faiss_path = self._index_dir() / "index.faiss"
-        if not meta_path.exists():
-            return False
         try:
+            idx_dir = self._index_dir()
+            meta_path = idx_dir / "metadata.json"
+            emb_path = idx_dir / "embeddings.npz"
+            if not meta_path.exists():
+                return False
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if meta.get("content_hash") != expected_hash:
                 return False
@@ -149,24 +163,61 @@ class HybridRAGPipeline:
             self.last_indexed_at = meta.get("last_indexed_at")
             self._build_bm25()
 
-            if faiss_path.exists():
-                import faiss
-
-                self._faiss_index = faiss.read_index(str(faiss_path))
-                self.vector_backend = "faiss+sentence-transformers"
-            else:
-                self._faiss_index = None
-                self.vector_backend = meta.get("vector_backend", "bm25-fallback")
+            if emb_path.exists():
+                with np.load(emb_path) as data:
+                    mat = data["matrix"]
+                if mat.shape[0] == len(self.chunks):
+                    self._chunk_matrix = mat
+                    self.vector_backend = "gemini-embeddings+bm25"
+                    self.degraded = False
+                    self.degraded_reason = None
+                    return True
+            # If cached index had no embeddings and Gemini is now configured, rebuild semantic vectors.
+            if get_settings().is_gemini_configured:
+                return False
+            self._chunk_matrix = None
+            self.vector_backend = meta.get("vector_backend", "bm25-degraded")
+            self.degraded = bool(meta.get("degraded", True))
+            self.degraded_reason = meta.get("degraded_reason")
             return True
         except Exception:
             return False
+
+    def _embed_chunks_with_gemini(self) -> None:
+        settings = get_settings()
+        if not self.chunks:
+            self._chunk_matrix = None
+            return
+        if not settings.is_gemini_configured:
+            self._chunk_matrix = None
+            self.vector_backend = "bm25-degraded"
+            self.degraded = True
+            self.degraded_reason = "GEMINI_API_KEY is not configured; semantic embeddings are disabled."
+            return
+
+        texts = [c.text for c in self.chunks]
+        vectors, _tokens, err = gemini_service.embed_texts(texts, model=settings.embedding_model)
+        if vectors is not None:
+            arr = np.asarray(vectors, dtype="float32")
+            self._chunk_matrix = _l2_normalize(arr)
+            self.vector_backend = "gemini-embeddings+bm25"
+            self.degraded = False
+            self.degraded_reason = None
+        else:
+            self._chunk_matrix = None
+            self.vector_backend = "bm25-degraded"
+            self.degraded = True
+            self.degraded_reason = err or "Gemini embedding generation failed."
 
     def build_index(self, *, force_rebuild: bool = False) -> dict:
         settings = get_settings()
         kb_path = self._kb_path()
         if not kb_path.exists():
             self.chunks = []
+            self._chunk_matrix = None
             self.vector_backend = "missing-knowledge-base"
+            self.degraded = True
+            self.degraded_reason = "Knowledge base file not found."
             self._initialized = True
             return self.status()
 
@@ -186,29 +237,7 @@ class HybridRAGPipeline:
         self.content_hash = content_hash
         self.last_indexed_at = datetime.now(timezone.utc).isoformat()
         self._build_bm25()
-
-        # Attempt FAISS + SentenceTransformers vector index
-        self._faiss_index = None
-        embedder = self._load_embedder()
-        if embedder is not None and self.chunks:
-            try:
-                import faiss
-                import numpy as np
-
-                texts = [c.text for c in self.chunks]
-                embeddings = embedder.encode(texts, normalize_embeddings=True, show_progress_bar=False)
-                arr = np.asarray(embeddings, dtype="float32")
-                index = faiss.IndexFlatIP(arr.shape[1])
-                index.add(arr)
-                self._faiss_index = index
-                faiss.write_index(index, str(self._index_dir() / "index.faiss"))
-                self.vector_backend = "faiss+sentence-transformers"
-            except Exception:
-                self._faiss_index = None
-                self.vector_backend = "bm25-hybrid-fallback"
-        else:
-            self.vector_backend = "bm25-hybrid-fallback"
-
+        self._embed_chunks_with_gemini()
         self._save_metadata()
         self._initialized = True
         return self.status()
@@ -233,6 +262,7 @@ class HybridRAGPipeline:
 
     def retrieve(self, query: str, *, top_k: Optional[int] = None) -> List[RetrievedChunk]:
         self.ensure_initialized()
+        self.last_query_embedding_tokens = 0
         if not self.chunks or not query.strip():
             return []
 
@@ -246,34 +276,37 @@ class HybridRAGPipeline:
         kw_max = max(kw_raw) if kw_raw else 0.0
         kw_norm = [s / kw_max if kw_max > 0 else 0.0 for s in kw_raw]
 
-        # Semantic scores (FAISS + SentenceTransformers)
+        # Semantic scores (Gemini Embeddings + cosine similarity)
         sem_norm = [0.0] * len(self.chunks)
         has_semantic = False
-        if self._faiss_index is not None:
-            embedder = self._load_embedder()
-            if embedder is not None:
-                try:
-                    import numpy as np
 
-                    q_emb = embedder.encode([query], normalize_embeddings=True, show_progress_bar=False)
-                    q_arr = np.asarray(q_emb, dtype="float32")
-                    scores, indices = self._faiss_index.search(q_arr, len(self.chunks))
-                    for score, idx in zip(scores[0], indices[0]):
-                        if 0 <= idx < len(self.chunks):
-                            # Cosine sim [-1, 1] -> [0, 1]
-                            sem_norm[idx] = max(0.0, float(score))
-                    has_semantic = True
-                except Exception:
-                    has_semantic = False
+        if self._chunk_matrix is None and settings.is_gemini_configured:
+            self._embed_chunks_with_gemini()
+
+        if self._chunk_matrix is not None:
+            q_vecs, q_tok, err = gemini_service.embed_texts([query], model=settings.embedding_model)
+            self.last_query_embedding_tokens = q_tok
+            if q_vecs is not None and len(q_vecs) == 1:
+                q_arr = _l2_normalize(np.asarray(q_vecs, dtype="float32"))[0]
+                sims = self._chunk_matrix @ q_arr
+                sem_norm = [max(0.0, float(s)) for s in sims]
+                has_semantic = True
+                self.degraded = False
+                self.degraded_reason = None
+                self.vector_backend = "gemini-embeddings+bm25"
+            else:
+                # Never silently hide semantic embedding failures
+                self.degraded = True
+                self.degraded_reason = err or "Query embedding failed; degraded to BM25-only retrieval."
+                self.vector_backend = "bm25-degraded"
 
         results: List[RetrievedChunk] = []
+        q_lower = query.lower()
         for idx, chunk in enumerate(self.chunks):
             if has_semantic:
                 combined = alpha * sem_norm[idx] + (1.0 - alpha) * kw_norm[idx]
             else:
                 combined = kw_norm[idx]
-            # Boost exact phrase matches from section headers
-            q_lower = query.lower()
             if chunk.section.lower() in q_lower and len(chunk.section) > 4:
                 combined = min(1.0, combined + 0.12)
             results.append(
@@ -286,10 +319,8 @@ class HybridRAGPipeline:
             )
 
         results.sort(key=lambda r: r.score, reverse=True)
-        # Filter out pure zero matches only if we have non-zero results
         nonzero = [r for r in results if r.score > 0.0]
-        selected = (nonzero if nonzero else results)[:k]
-        return selected
+        return (nonzero if nonzero else results)[:k]
 
     def status(self) -> dict:
         settings = get_settings()
@@ -299,6 +330,8 @@ class HybridRAGPipeline:
             "indexed_chunks": len(self.chunks),
             "embedding_model": settings.embedding_model,
             "vector_backend": self.vector_backend,
+            "degraded": self.degraded,
+            "degraded_reason": self.degraded_reason,
             "last_indexed_at": self.last_indexed_at,
             "content_hash": self.content_hash,
         }

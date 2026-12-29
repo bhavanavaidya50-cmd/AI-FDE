@@ -5,7 +5,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import docx
-import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
@@ -47,16 +46,30 @@ def client():
 
 
 def _make_pdf_bytes() -> bytes:
-    pdf = pymupdf.open()
-    page = pdf.new_page()
-    page.insert_text(
-        (72, 72),
-        "Priya Nair\nSkills\nPython, FastAPI, RAG, FAISS, SQL, Docker, 3 years of experience\n"
-        "Education\nB.Tech Computer Science\nWork Experience\nBackend Engineer building APIs",
+    """Build a minimal valid single-page PDF in pure Python (no pymupdf dependency)."""
+    text = (
+        "Priya Nair Skills: Python, FastAPI, RAG, FAISS, SQL, Docker, 3 years of experience "
+        "Education: B.Tech Computer Science Work Experience: Backend Engineer building APIs"
     )
-    data = pdf.tobytes()
-    pdf.close()
-    return data
+    stream = f"BT /F1 11 Tf 50 720 Td ({text}) Tj ET".encode("latin-1")
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        f"4 0 obj << /Length {len(stream)} >> stream\n".encode("latin-1") + stream + b"\nendstream endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("latin-1"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
+    out.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1"))
+    return bytes(out)
 
 
 def _make_docx_bytes() -> bytes:
@@ -118,6 +131,47 @@ def test_production_disables_sqlite_fallback(monkeypatch):
     prod_settings = Settings(app_env="production", database_url="")
     with pytest.raises(RuntimeError, match="silent SQLite fallback is disabled"):
         _ = prod_settings.effective_database_url
+
+
+def test_rag_reports_degraded_state_when_embeddings_unavailable():
+    rag_pipeline.build_index(force_rebuild=True)
+    st = rag_pipeline.status()
+    assert st["degraded"] is True
+    assert st["degraded_reason"]
+    assert "bm25-degraded" in st["vector_backend"]
+
+
+def test_resume_rejects_empty_corrupted_and_invalid_files(client: TestClient):
+    reg = client.post(
+        "/api/auth/register",
+        json={"email": "badfiles@example.com", "password": "Password!123", "full_name": "Bad Files"},
+    )
+    tok = (
+        reg.json()["access_token"]
+        if reg.status_code == 201
+        else client.post("/api/auth/login", json={"email": "badfiles@example.com", "password": "Password!123"}).json()["access_token"]
+    )
+    h = {"Authorization": f"Bearer {tok}"}
+
+    # Empty PDF
+    r_empty = client.post("/api/resume/upload", headers=h, files={"file": ("empty.pdf", b"", "application/pdf")})
+    assert r_empty.status_code == 400
+
+    # Corrupted PDF
+    r_corrupt_pdf = client.post("/api/resume/upload", headers=h, files={"file": ("corrupt.pdf", b"%PDF-1.4\ngarbage", "application/pdf")})
+    assert r_corrupt_pdf.status_code in {400, 422}
+
+    # Corrupted DOCX
+    r_corrupt_docx = client.post(
+        "/api/resume/upload",
+        headers=h,
+        files={"file": ("corrupt.docx", b"PK\x03\x04not-a-valid-docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+    )
+    assert r_corrupt_docx.status_code in {400, 422}
+
+    # Invalid extension
+    r_txt = client.post("/api/resume/upload", headers=h, files={"file": ("notes.txt", b"hello", "text/plain")})
+    assert r_txt.status_code == 400
 
 
 def test_configured_pricing_cost_math(monkeypatch):

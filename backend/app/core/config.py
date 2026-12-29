@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     faiss_index_dir: str = "app/data/faiss_index"
 
     # RAG
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embedding_model: str = "gemini-embedding-001"
     rag_chunk_size: int = 750
     rag_chunk_overlap: int = 120
     rag_top_k: int = 6
